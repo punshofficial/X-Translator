@@ -1,0 +1,47 @@
+name: Publish X Translator v0.3.2
+on:
+  push:
+    branches: [release/v0.3.2]
+permissions:
+  contents: write
+jobs:
+  release:
+    if: github.repository == 'punshofficial/X-Translator' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch only the reviewed public commit
+        run: |
+          git init -q
+          git fetch --depth 1 https://github.com/punshofficial/X-Translator.git 4f38a781b6b0e1b94348b3bc2b978f368f954e67
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "4f38a781b6b0e1b94348b3bc2b978f368f954e67"
+      - name: Test and reproduce the reviewed ZIP
+        env:
+          TZ: UTC
+        run: |
+          npm run check
+          # Reproduce the original file timestamps stored in the reviewed ZIP.
+          touch -t 202612280914.06 *.js *.css *.html LICENSE THIRD_PARTY_NOTICES.md icons/*.png
+          touch -t 202612280915.56 manifest.json
+          touch -t 202612280918.58 content.css
+          touch -t 202612280921.10 content.js
+          touch -t 202612280916.38 tweet-data.js
+          touch -t 202612280920.10 x-data-bridge.js
+          npm run package
+          echo '245d86854453d0e89df710ee95d5249f4de396f235fd9f18a70a1e7ee4b82a8d  releases/x-translator-v0.3.2.zip' | sha256sum --check
+      - name: Publish release and archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.3.2 releases/x-translator-v0.3.2.zip --repo punshofficial/X-Translator --target 4f38a781b6b0e1b94348b3bc2b978f368f954e67 --title "X Translator v0.3.2" --notes-file - <<'NOTES'
+          ## Что изменилось
+
+          - Исправлен перевод постов, ответов и цитат в новой разметке X. Старая разметка по-прежнему поддерживается.
+          - Длинные посты и цитаты теперь можно получить из нового GraphQL API и из данных, загруженных вместе со страницей.
+          - Исправлено отображение значка перевода в новом интерфейсе.
+
+          Спасибо за подробный разбор в #1!
+
+          Для ручной установки скачайте `x-translator-v0.3.2.zip`, распакуйте архив и выберите «Загрузить распакованное расширение» в режиме разработчика Chrome. Затем обновите вкладку X.
+          NOTES
