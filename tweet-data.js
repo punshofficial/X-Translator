@@ -71,7 +71,7 @@
       id,
       text: value.text,
       lang: String(value.lang || "").slice(0, 32),
-      textSource: value.textSource === "note" ? "note" : "legacy",
+      textSource: ["note", "details"].includes(value.textSource) ? value.textSource : "legacy",
       displayRange,
       entities,
       quotedId: safeId(value.quotedId),

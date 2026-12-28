@@ -7,8 +7,8 @@
   const MAX_TEXT_LENGTH = 100000;
   const MAX_ENTITIES = 500;
   const ID_PATTERN = /^\d{1,30}$/;
-  const GRAPHQL_PATH = /\/i\/api\/graphql\/[^/]+\/([^/?#]+)/u;
-  const X_API_PATH = /^\/(?:i\/api\/|1\.1\/|2\/)/u;
+  const GRAPHQL_PATH = /^\/(?:i\/api\/)?graphql\/[^/]+\/([^/?#]+)/u;
+  const X_API_PATH = /^\/(?:i\/api\/|graphql\/|1\.1\/|2\/)/u;
   const xhrRequests = new WeakMap();
 
   function decodeHtmlEntities(value) {
@@ -54,14 +54,25 @@
     }
   }
 
-  function normalizeEntity(type, entity) {
+  function locateToken(text, token) {
+    const start = text.indexOf(token);
+    return start < 0 ? null : [start, start + token.length];
+  }
+
+  function normalizeEntity(type, entity, text, points) {
     if (!entity || typeof entity !== "object") return null;
-    const indices = safeIndices(entity.indices);
-    if (!indices) return null;
+    let indices = safeIndices(entity.indices || [entity.start, entity.end]);
 
     if (type === "url" || type === "media") {
-      const raw = typeof entity.url === "string" ? entity.url.slice(0, 2048) : "";
+      let raw = typeof entity.url === "string" ? entity.url.slice(0, 2048) : "";
+      if (!raw && type === "media" && indices) {
+        const token = (points || text).slice(...indices);
+        raw = Array.isArray(token) ? token.join("") : token;
+        if (!/^https:\/\/t\.co\/\w+$/u.test(raw)) return null;
+      }
       if (!raw) return null;
+      indices ||= locateToken(text, raw);
+      if (!indices) return null;
       return {
         type,
         indices,
@@ -72,10 +83,12 @@
     }
 
     const prefix = type === "mention" ? "@" : type === "hashtag" ? "#" : "$";
-    const name = String(type === "mention" ? entity.screen_name : entity.text || "")
+    const name = String((type === "mention" ? entity.screen_name : entity.text || entity.tag) || "")
       .replace(/^[@#$]/, "")
       .slice(0, 256);
     if (!name) return null;
+    indices ||= locateToken(text, prefix + name);
+    if (!indices) return null;
     return {
       type,
       indices,
@@ -87,7 +100,7 @@
     };
   }
 
-  function normalizeEntities(entitySet) {
+  function normalizeEntities(entitySet, text, points) {
     if (!entitySet || typeof entitySet !== "object") return [];
     const groups = [
       ["url", entitySet.urls],
@@ -99,8 +112,8 @@
     const entities = [];
     for (const [type, values] of groups) {
       if (!Array.isArray(values)) continue;
-      for (const value of values) {
-        const normalized = normalizeEntity(type, value);
+      for (const value of values.slice(0, MAX_ENTITIES)) {
+        const normalized = normalizeEntity(type, value, text, points);
         if (normalized) entities.push(normalized);
         if (entities.length >= MAX_ENTITIES) break;
       }
@@ -117,7 +130,10 @@
   }
 
   function quotedTweetId(tweet) {
-    return safeId(unwrapTweet(tweet?.quoted_status_result?.result)?.rest_id);
+    const quoted = tweet.quoted_tweet_results;
+    return safeId(unwrapTweet(quoted?.result || quoted)?.rest_id)
+      || safeId(unwrapTweet(tweet.quoted_status_result?.result)?.rest_id)
+      || safeId(tweet.legacy?.quoted_status_id_str);
   }
 
   function recordFromTweet(input) {
@@ -129,29 +145,42 @@
     const note = tweet.note_tweet?.note_tweet_results?.result;
     const legacy = tweet.legacy && typeof tweet.legacy === "object" ? tweet.legacy : null;
     const noteText = typeof note?.text === "string" ? note.text : "";
-    const fallbackText = typeof legacy?.full_text === "string"
-      ? legacy.full_text
-      : typeof tweet.full_text === "string"
-        ? tweet.full_text
-        : "";
-    const rawText = noteText || fallbackText;
+    const details = tweet.details;
+    const detailsText = typeof details?.full_text === "string" ? details.full_text : "";
+    const rawText = noteText || detailsText
+      || (typeof legacy?.full_text === "string" && legacy.full_text)
+      || (typeof tweet.full_text === "string" && tweet.full_text);
     if (!rawText || rawText.length > MAX_TEXT_LENGTH) return null;
 
-    const source = noteText ? "note" : "legacy";
-    const rawRange = source === "note"
-      ? null
-      : legacy?.display_text_range || tweet.display_text_range;
-    const entitySet = source === "note"
-      ? note.entity_set || note.entities
-      : legacy?.entities || tweet.entities;
+    const source = noteText ? "note" : detailsText ? "details" : "legacy";
+    const text = decodeHtmlEntities(rawText);
+    const entities = legacy?.entities || tweet.entities || {};
+    const entitySet = noteText ? note.entity_set || note.entities : {
+      urls: tweet.url_entities || details?.url_entities || entities.urls,
+      media: tweet.media_entities2 || details?.media_entities2 || legacy?.extended_entities?.media || entities.media,
+      hashtags: tweet.hashtag_entities || details?.hashtag_entities || entities.hashtags,
+      user_mentions: tweet.user_mention_entities || entities.user_mentions,
+      symbols: tweet.cashtag_entities || entities.symbols,
+    };
+    let displayRange = noteText ? null : safeIndices(
+      details?.display_text_range || legacy?.display_text_range || tweet.display_text_range,
+    );
+    // Relay counts Unicode code points. The content script slices UTF-16 strings.
+    const points = source === "details" && /[\u{10000}-\u{10ffff}]/u.test(rawText)
+      ? Array.from(rawText) : null;
+    if (displayRange && source === "details" && (points || text !== rawText)) {
+      displayRange = displayRange.map((end) => (
+        decodeHtmlEntities(points ? points.slice(0, end).join("") : rawText.slice(0, end)).length
+      ));
+    }
 
     return {
       id,
-      text: decodeHtmlEntities(rawText),
-      lang: String(legacy?.lang || tweet.lang || note?.lang || "").slice(0, 32),
+      text,
+      lang: String(details?.lang || legacy?.lang || tweet.lang || note?.lang || "").slice(0, 32),
       textSource: source,
-      displayRange: rawRange == null ? null : safeIndices(rawRange),
-      entities: normalizeEntities(entitySet),
+      displayRange,
+      entities: normalizeEntities(entitySet, rawText, points),
       quotedId: quotedTweetId(tweet),
     };
   }
@@ -162,7 +191,8 @@
       return true;
     }
     return Boolean(value.rest_id && (
-      value.legacy?.full_text
+      value.details?.full_text
+      || value.legacy?.full_text
       || value.full_text
       || value.note_tweet?.note_tweet_results?.result?.text
     ));
@@ -170,14 +200,16 @@
 
   function preferRecord(current, candidate) {
     if (!current) return candidate;
-    if (candidate.textSource === "note" && current.textSource !== "note") return candidate;
-    if (candidate.text.length > current.text.length) return candidate;
-    return {
-      ...current,
-      quotedId: current.quotedId || candidate.quotedId,
-      lang: current.lang || candidate.lang,
-      entities: current.entities.length ? current.entities : candidate.entities,
-    };
+    const preferCandidate = (candidate.textSource === "note") !== (current.textSource === "note")
+      ? candidate.textSource === "note"
+      : candidate.text.length > current.text.length;
+    const [best, other] = preferCandidate ? [candidate, current] : [current, candidate];
+    const quotedId = best.quotedId || other.quotedId;
+    const lang = best.lang || other.lang;
+    const entities = best.text === other.text && !best.entities.length && other.entities.length
+      ? other.entities : best.entities;
+    if (best.quotedId === quotedId && best.lang === lang && best.entities === entities) return best;
+    return { ...best, quotedId, lang, entities };
   }
 
   function collectTweetRecords(payload) {
@@ -211,6 +243,7 @@
   function requestDescriptor(value) {
     let url = "";
     if (typeof value === "string") url = value;
+    else if (value instanceof URL) url = value.href;
     else if (value && typeof value.url === "string") url = value.url;
     if (!url) return null;
 
@@ -227,6 +260,7 @@
       || hostname === "twitter.com"
       || hostname.endsWith(".twitter.com");
     if (!isXHost || !X_API_PATH.test(parsed.pathname)) return null;
+    if (parsed.pathname.startsWith("/graphql/") && hostname !== "api.x.com") return null;
 
     const graphqlMatch = parsed.pathname.match(GRAPHQL_PATH);
     if (graphqlMatch) {
@@ -288,6 +322,37 @@
       return;
     }
     inspectPayload(payload, operation);
+  }
+
+  // At document_start the page has not populated its hydration data yet.
+  // Read only the two known roots. Never evaluate script contents or issue a request.
+  function observeInitialData() {
+    const sent = new Map();
+    function inspect() {
+      const records = new Map();
+      for (const read of [() => global.__INITIAL_DATA__, () => global.$R?.tsr]) {
+        try {
+          let data = read();
+          if (typeof data === "string" && data.length <= 20_000_000) data = JSON.parse(data);
+          for (const record of collectTweetRecords(data)) {
+            const previous = records.get(record.id) || sent.get(record.id);
+            const best = preferRecord(previous, record);
+            if (previous !== best) records.set(record.id, best);
+          }
+        } catch {
+          // A malformed or unavailable root must not disable the other source.
+        }
+      }
+      const changes = [...records.values()].slice(0, MAX_RECORDS);
+      for (const record of changes) sent.set(record.id, record);
+      publish("InitialData", changes);
+    }
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", inspect, { once: true });
+    } else {
+      global.setTimeout?.(inspect, 0);
+    }
+    if (document.readyState !== "complete") global.addEventListener?.("load", inspect, { once: true });
   }
 
   function observeFetch() {
@@ -367,4 +432,5 @@
   if (typeof document === "undefined" || typeof document.dispatchEvent !== "function") return;
   observeFetch();
   observeXhr();
+  observeInitialData();
 })(globalThis);

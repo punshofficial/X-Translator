@@ -337,3 +337,119 @@ test("the page bridge observes an XHR UserTweets response with a complete long p
     record.id === "2078493463910215970" && record.textSource === "note"
   )));
 });
+
+function relayPost() {
+  const visible = "🚀 Tom &amp; Jerry #news https://t.co/abc";
+  const end = Array.from(visible).length;
+  return {
+    rest_id: "700",
+    details: { full_text: visible + " https://t.co/pic", display_text_range: [0, end] },
+    legacy: { lang: "en", full_text: "Old preview" },
+    hashtag_entities: [{ text: "news", indices: [18, 23] }],
+    url_entities: [{
+      url: "https://t.co/abc", display_url: "example.com/a", expanded_url: "https://example.com/a",
+    }],
+    media_entities2: [{ type: "photo", indices: [end + 1, end + 17] }],
+    quoted_tweet_results: {
+      result: {
+        __typename: "TweetWithVisibilityResults",
+        tweet: { rest_id: "701", details: { lang: "es", full_text: "Una cita" } },
+      },
+    },
+  };
+}
+
+test("Relay preserves the quote, display range, hashtag, URL without indices and media without URL", () => {
+  const records = pageBridge.collectTweetRecords({ data: { tweet: relayPost() } });
+  const clean = tweetData.sanitizeTweetDataEnvelope({ records });
+  const [main, quote] = clean.records;
+  assert.equal(clean.records.length, 2);
+  assert.equal(main.textSource, "details");
+  assert.equal(main.lang, "en");
+  assert.equal(main.text.slice(...main.displayRange), "🚀 Tom & Jerry #news https://t.co/abc");
+  assert.equal(main.quotedId, "701");
+  assert.equal(quote.id, "701");
+  assert.equal(quote.text, "Una cita");
+  assert.equal(quote.lang, "es");
+  assert.deepEqual(Array.from(main.entities, (entity) => entity.type), ["hashtag", "url", "media"]);
+  assert.equal(main.entities[0].raw, "#news");
+  assert.equal(main.entities[1].href, "https://example.com/a");
+  assert.equal(main.entities[2].raw, "https://t.co/pic");
+});
+
+test("Note Tweet still takes precedence over Relay preview text and preview entities", () => {
+  const tweet = relayPost();
+  tweet.note_tweet = { note_tweet_results: { result: { text: "Complete note" } } };
+  const [record] = pageBridge.collectTweetRecords([tweet]);
+  assert.equal(record.text, "Complete note");
+  assert.equal(record.textSource, "note");
+  assert.equal(record.displayRange, null);
+  assert.equal(record.entities.length, 0);
+  assert.equal(record.quotedId, "701");
+});
+
+function installBridge(overrides = {}) {
+  const events = [];
+  const listeners = {};
+  const context = vm.createContext({
+    URL,
+    CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init.detail; } },
+    document: {
+      readyState: "loading",
+      dispatchEvent: (event) => events.push(JSON.parse(event.detail)),
+      addEventListener: (name, callback) => { listeners[name] = callback; },
+    },
+    addEventListener: (name, callback) => { listeners[name] = callback; },
+    ...overrides,
+  });
+  vm.runInContext(bridgeSource, context);
+  return { context, events, listeners };
+}
+
+test("fetch handles api.x.com GraphQL and flow timeline without consuming unrelated responses", async () => {
+  let clones = 0;
+  const response = {
+    ok: true,
+    clone() {
+      clones++;
+      return { json: async () => ({ data: relayPost() }) };
+    },
+  };
+  const { context, events } = installBridge({ fetch: async () => response });
+  for (const request of [
+    new URL("https://api.x.com/graphql/hash/TweetDetail?variables=ignored"),
+    { url: "https://api.x.com/1.1/flow/timeline.json" },
+    "https://api.x.com.example.org/graphql/hash/Fake",
+    "https://example.org/i/api/graphql/hash/Fake",
+    "https://x.com/settings",
+  ]) {
+    assert.equal(await context.fetch(request), response);
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(clones, 2);
+  assert.deepEqual(events.map((event) => event.operation), ["TweetDetail", "api_timeline"]);
+  assert.equal(events[0].records[0].quotedId, "701");
+});
+
+test("SSR reads both hydration roots after document_start and skips unchanged data on load", () => {
+  const { context, events, listeners } = installBridge();
+  const data = { data: relayPost(), account: { name: "private-name" } };
+  data.self = data;
+  context.$R = { tsr: data };
+  context.__INITIAL_DATA__ = JSON.stringify({ rest_id: "799", details: { full_text: "First post" } });
+  listeners.DOMContentLoaded();
+  listeners.load();
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].records.map((record) => record.id).sort(), ["700", "701", "799"]);
+  assert.ok(!JSON.stringify(events).includes("private-name"));
+});
+
+test("a broken SSR root does not prevent late data from the second root", () => {
+  const { context, events, listeners } = installBridge();
+  context.__INITIAL_DATA__ = "{bad json";
+  listeners.DOMContentLoaded();
+  assert.equal(events.length, 0);
+  context.$R = { tsr: [relayPost()] };
+  listeners.load();
+  assert.equal(events[0].records.length, 2);
+});

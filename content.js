@@ -14,6 +14,13 @@
   } = XTranslatorTweetData;
 
   const PRIMARY_SELECTOR = '[data-testid="tweetText"]';
+  const NEW_TEXT_SELECTOR = "article div[lang].whitespace-pre-wrap:not([data-xtr-owned])";
+  const TEXT_SELECTOR = `${PRIMARY_SELECTOR}, ${NEW_TEXT_SELECTOR}`;
+  const EDITOR_SELECTOR = '[role="textbox"], [contenteditable]:not([contenteditable="false"])';
+  const UI_SELECTOR = [
+    EDITOR_SELECTOR, "header", "footer", "nav", "button", '[role="button"]', '[role="menu"]',
+    '[aria-hidden="true"]', "[hidden]", '[data-testid="User-Name"]',
+  ].join(", ");
   const PUBLIC_ARTICLE_SELECTOR = 'article[data-tweet-id][itemtype="https://schema.org/SocialMediaPosting"]';
   const OWNED_SELECTOR = "[data-xtr-owned]";
   const NATIVE_TRANSLATION_HIDDEN_ATTR = "data-xtr-native-translation-hidden";
@@ -93,11 +100,16 @@
 
   function storeTweetRecord(record) {
     const current = tweetRecords.get(record.id);
-    const preferred = !current
-      || (record.textSource === "note" && current.textSource !== "note")
-      || record.text.length > current.text.length
-      ? record
-      : current;
+    let preferred = record;
+    if (current) {
+      const keepCurrent = (current.textSource === "note") !== (record.textSource === "note")
+        ? current.textSource === "note"
+        : current.text.length >= record.text.length;
+      preferred = keepCurrent ? current : record;
+      const other = keepCurrent ? record : current;
+      preferred.quotedId ||= other.quotedId;
+      if (preferred.text === other.text && !preferred.entities.length) preferred.entities = other.entities;
+    }
     tweetRecords.delete(record.id);
     tweetRecords.set(record.id, preferred);
     while (tweetRecords.size > TWEET_RECORD_LIMIT) {
@@ -171,7 +183,7 @@
           ))
           || [...mutation.addedNodes].some((node) => (
             node.nodeType === Node.ELEMENT_NODE
-            && (node.matches?.(PRIMARY_SELECTOR) || node.querySelector?.(PRIMARY_SELECTOR))
+            && (node.matches?.(TEXT_SELECTOR) || node.querySelector?.(TEXT_SELECTOR))
           ))
         );
       }
@@ -270,21 +282,45 @@
     }, delay);
   }
 
+  // Use the same ordered sources for scanning and for main/quote identity.
+  // Cloned translations retain X's classes and lang. Exclude all owned nodes.
+  function findTextTargets(root) {
+    if (/^\/(?:messages|i\/chat)(?:\/|$)/u.test(location.pathname)) return [];
+    const targets = new Set();
+    for (const element of root.querySelectorAll(TEXT_SELECTOR)) {
+      if (element.closest(OWNED_SELECTOR)) continue;
+      if (!element.matches(PRIMARY_SELECTOR) && (
+        element.closest(UI_SELECTOR) || element.querySelector(EDITOR_SELECTOR)
+        || element.closest(PRIMARY_SELECTOR) || element.querySelector(TEXT_SELECTOR)
+      )) continue;
+      targets.add(element);
+    }
+
+    const articles = [...root.querySelectorAll(PUBLIC_ARTICLE_SELECTOR)];
+    if (root.matches?.(PUBLIC_ARTICLE_SELECTOR)) articles.unshift(root);
+    for (const article of articles) {
+      if (article.querySelector(PRIMARY_SELECTOR)) continue;
+      const element = findPublicPostText(article);
+      if (element && ![...targets].some((other) => (
+        other.contains(element) || element.contains(other)
+      ))) targets.add(element);
+    }
+    const ordered = [...targets];
+    if (articles.length) ordered.sort((a, b) => (
+      a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
+    ));
+    return ordered;
+  }
+
   function scanDocument() {
     if (!enabled) return;
+    const targets = findTextTargets(document);
+    const active = new Set(targets);
+    for (const state of trackedStates) {
+      if (state.element.isConnected && !active.has(state.element)) cleanupState(state);
+    }
 
-    const targets = new Set();
-    document.querySelectorAll(PRIMARY_SELECTOR).forEach((element) => {
-      if (!element.closest(OWNED_SELECTOR)) targets.add(element);
-    });
-
-    document.querySelectorAll(PUBLIC_ARTICLE_SELECTOR).forEach((article) => {
-      if (article.querySelector(PRIMARY_SELECTOR)) return;
-      const element = findPublicPostText(article);
-      if (element) targets.add(element);
-    });
-
-    [...targets]
+    targets
       .filter((element) => states.has(element) || isNearViewport(element))
       .map((element) => ({ element, priority: elementPriority(element) }))
       .sort((left, right) => left.priority - right.priority)
@@ -328,22 +364,14 @@
     if (!enabled || !element.isConnected || element.closest(OWNED_SELECTOR)) return;
 
     const request = buildRequest(element);
-    if (!request.plainText || request.plainText.length < 2) {
-      releaseSource(element);
-      return;
-    }
-    if (!request.hasTranslatableText) {
-      const existing = states.get(element);
-      if (existing) cleanupState(existing);
-      releaseSource(element);
-      return;
-    }
-
     // Do not inherit <html lang>: on public X pages it describes the interface,
     // not the post. When the text container has no own language, let Bing
     // detect it from the post body.
     const sourceLanguage = element.getAttribute("lang") || "";
-    if (languagesMatch(sourceLanguage, TARGET_LANGUAGE)) {
+    if (request.plainText.length < 2 || !request.hasTranslatableText
+      || languagesMatch(sourceLanguage, TARGET_LANGUAGE)) {
+      const existing = states.get(element);
+      if (existing) cleanupState(existing);
       releaseSource(element);
       return;
     }
@@ -518,6 +546,8 @@
       if (state.resourceId || statusIdFromPath(state.postKey)) {
         const entry = ensureExpansionPrefetch(state);
         waitForExpansionPrefetch(state, entry);
+      } else if (element.matches(NEW_TEXT_SELECTOR) && statusIdFromPath(window.location.pathname)) {
+        resolveThreadExpansion(state);
       } else {
         markForRetry(state, 0, "full-text");
       }
@@ -577,9 +607,8 @@
   }
 
   function locateTarget(element) {
-    const containerElement = element.closest('article[data-testid="tweet"]')
-      || element.closest("article")
-      || element.parentElement;
+    const article = element.closest("article");
+    const containerElement = article?.parentElement?.closest("article") || article || element.parentElement;
     if (!containerElement) {
       return {
         containerElement: null,
@@ -591,11 +620,13 @@
         targetRole: "unknown",
       };
     }
-    const targets = [...containerElement.querySelectorAll(PRIMARY_SELECTOR)];
+    const targets = findTextTargets(containerElement);
     const targetIndex = targets.indexOf(element);
-    const targetContainer = findTargetContainer(element, containerElement);
-    const statusLink = findStatusLink(containerElement);
-    const postKey = statusLink?.getAttribute?.("href") || "";
+    const targetContainer = findTargetContainer(element, containerElement, targets);
+    const statusLink = findStatusLink(containerElement, targets.slice(1));
+    const articleId = containerElement.getAttribute("data-tweet-id");
+    const postKey = statusLink?.getAttribute("href")
+      || (/^\d{1,30}$/u.test(articleId) ? `/i/status/${articleId}` : "");
     const outerId = statusIdFromPath(postKey);
     const targetRole = targetIndex > 0 ? "quote" : "main";
     const scopedId = statusIdFromPath(findStatusLink(targetContainer)?.getAttribute?.("href"));
@@ -604,7 +635,7 @@
       : scopedId && scopedId !== outerId
         ? scopedId
         : tweetRecords.get(outerId)?.quotedId || "";
-    const identity = outerId || normalizeStatusPath(postKey);
+    const identity = outerId || resourceId || (postKey && normalizeStatusPath(postKey));
     const result = {
       containerElement,
       targetContainer,
@@ -624,19 +655,22 @@
     return result;
   }
 
-  function findTargetContainer(element, outerContainer) {
+  function findTargetContainer(element, outerContainer, targets) {
     let scope = element;
     for (let parent = element.parentElement; parent && parent !== outerContainer; parent = parent.parentElement) {
-      if (parent.querySelectorAll(PRIMARY_SELECTOR).length !== 1) break;
+      if (targets.some((other) => other !== element && parent.contains(other))) break;
       scope = parent;
     }
-    return scope;
+    return targets.length === 1 ? outerContainer : scope;
   }
 
-  function findStatusLink(root) {
-    if (!root) return null;
-    const timed = root.querySelector?.('a[href*="/status/"] time')?.closest?.("a");
-    return timed || root.querySelector?.('a[href*="/status/"]') || null;
+  function findStatusLink(root, quotes = []) {
+    const links = [...root.querySelectorAll('a[href*="/status/"]')].filter((link) => {
+      if (link.closest(OWNED_SELECTOR) || link.closest(TEXT_SELECTOR)) return false;
+      const scope = link.parentElement?.closest('article, [role="link"]');
+      return scope === root || !quotes.some((quote) => scope?.contains(quote));
+    });
+    return links.find((link) => link.querySelector("time")) || links[0] || null;
   }
 
   function statusIdFromPath(value) {
@@ -715,6 +749,28 @@
         resolved.errorKind || "full-text",
       );
     });
+  }
+
+  // A thread's main article can omit its own permalink. Never assign the
+  // thread ID to an unrelated reply merely because it shares the page URL.
+  async function resolveThreadExpansion(state) {
+    state.status = "loading";
+    scheduleInitialLoading(state);
+    const path = location.pathname;
+    const parent = await waitForTweetRecord(statusIdFromPath(path));
+    const record = state.targetRole === "quote" && parent
+      ? await waitForTweetRecord(parent.quotedId) : parent;
+    if (!enabled || !state.element.isConnected || states.get(state.element) !== state) return;
+    const preview = expansionBase(state.plainText);
+    if (!record || path !== location.pathname || !preview
+      || !normalizePlainText(record.text).startsWith(preview)) {
+      markForRetry(state, 0, "full-text");
+      return;
+    }
+    state.resourceId = record.id;
+    state.postKey = path;
+    state.targetKey = `${parent.id}:${state.targetRole}:${state.targetIndex}`;
+    waitForExpansionPrefetch(state, ensureExpansionPrefetch(state));
   }
 
   function ensureExpansionPrefetch(state) {
@@ -2024,7 +2080,7 @@
         if (state.view) state.view.nativeTranslationRows = state.nativeTranslationRows;
         return;
       }
-      if (candidate.matches?.(PRIMARY_SELECTOR) || candidate.querySelector?.(PRIMARY_SELECTOR)) return;
+      if (candidate.matches?.(TEXT_SELECTOR) || candidate.querySelector?.(TEXT_SELECTOR)) return;
       candidate = candidate.previousElementSibling;
     }
   }
@@ -2058,6 +2114,7 @@
     clearStatePending(state);
     removeStateView(state);
     state.status = "removed";
+    if (states.get(state.element) === state) states.delete(state.element);
     trackedStates.delete(state);
   }
 

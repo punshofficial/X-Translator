@@ -33,3 +33,13 @@
 npm run check
 npm run package
 ```
+
+Для проверки разметки в Chromium установите Playwright в рабочей копии. Тесты используют локальные примеры страниц X и имитируют ответы переводчика. Вход в аккаунт не требуется.
+
+```bash
+npm install --no-save --package-lock=false playwright
+npx playwright install chromium
+npm run test:browser
+```
+
+Если Chromium уже установлен, можно пропустить загрузку браузера и указать путь к исполняемому файлу в переменной `CHROME_BIN`.
